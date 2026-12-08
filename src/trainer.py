@@ -1,3 +1,10 @@
+"""Configuration-driven training loop for the repository's segmentation models.
+
+The trainer builds a model, dataloaders, loss, optimizer, and checkpoint path
+from a JSON config, then logs training and validation results to Weights &
+Biases.
+"""
+
 import os
 import random
 import json
@@ -10,18 +17,30 @@ from tqdm import trange, tqdm
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torchinfo import summary
-import torchvision
 
 from .dataloaders import get_dataloaders
 from .losses import BoundaryDoULoss, DiceBCELoss
 from .metrics import BatchSegmentationMetrics
-from .unet import *
+from .unet import (
+    EarlyIntermediateFusionUNet,
+    IntermediateFusionUNet,
+    IntermediateFusionViTUNet,
+    LateFusionUNet,
+    Unet,
+    ViTUNet,
+)
 from .mirror_unet import MirrorUNet
 
 
 class Trainer:
+    """Assemble and run one configured segmentation training experiment."""
+
     def __init__(self, config_path):
+        """Build model and training components from a JSON config path.
+
+        Args:
+            config_path: Path to the experiment configuration file.
+        """
 
         with open(config_path, "r") as f:
             self.config = json.load(f)
@@ -235,9 +254,11 @@ class Trainer:
             min_lr = opt_cfg.get("min_lr", 1e-6)
 
             def make_lr_lambda(peak_lr):
+                """Create a warmup-plus-cosine schedule for one parameter group."""
                 min_ratio = min_lr / peak_lr
 
                 def lr_lambda(step):
+                    """Return the learning-rate multiplier for a scheduler step."""
                     if step < warmup_steps:
                         return (step + 1) / warmup_steps
                     progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
@@ -263,19 +284,6 @@ class Trainer:
             name=self.config["logging"].get("experiment_name", None),
         )
         wandb.watch(self.model, log="all", log_freq=50)
-
-        # Log model summary — dual-input for intermediate fusion
-        # input_shape = self.config["training"].get("input_shape", [1, 1, 256, 256])
-        # if self.fusion in ("intermediate", "early_intermediate", "late"):
-        #     dummy_ct  = torch.randn(*input_shape).to(self.device)
-        #     dummy_pet = torch.randn(*input_shape).to(self.device)
-        #     model_summary_str = str(summary(self.model, input_data=(dummy_ct, dummy_pet)))
-        # else:
-        #     dummy_input = torch.randn(*input_shape).to(self.device)
-        #     model_summary_str = str(summary(self.model, input_data=dummy_input))
-
-        # print(model_summary_str)
-        # wandb.log({"model_summary": wandb.Html(model_summary_str.replace("\n", "<br>"))})
 
         log_cfg = self.config.get("logging", {})
         self.save_best_dir = log_cfg.get("ckpt_dir") or self.config.get("ckpt_dir", "ckpts")
@@ -326,6 +334,7 @@ class Trainer:
 
 
     def train_one_epoch(self, epoch):
+        """Run one training pass and return the mean batch loss."""
         self.model.train()
         running_loss = 0.0
 
@@ -363,6 +372,7 @@ class Trainer:
 
     @torch.no_grad()
     def validate(self, epoch):
+        """Evaluate one epoch, log segmentation metrics, and return mean loss."""
         self.model.eval()
         val_loss = 0.0
         val_boundary_dou, val_focal_tversky = 0.0, 0.0
@@ -421,6 +431,7 @@ class Trainer:
         return val_loss
 
     def fit(self):
+        """Train until completion or early stopping, saving the best checkpoint."""
         epochs = self.config["training"].get("epochs", 50)
         best_val = float("inf")
         patience = 10

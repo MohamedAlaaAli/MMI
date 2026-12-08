@@ -90,6 +90,7 @@ class CaseError(Exception):
 # DICOM GEOMETRY / IO
 # ======================
 def _as_float_array(value):
+    """Convert DICOM multi-value coordinates to a float64 NumPy array."""
     return np.asarray([float(v) for v in value], dtype=np.float64)
 
 
@@ -187,6 +188,7 @@ def read_dicom_series(series_dir):
 
 
 def to_sitk(volume, geom):
+    """Wrap a z-y-x NumPy volume in a SimpleITK image with its DICOM geometry."""
     img = sitk.GetImageFromArray(volume)
     img.SetOrigin(geom["origin"])
     img.SetSpacing(geom["spacing"])
@@ -207,6 +209,7 @@ def _tag_str(ds, name, default=""):
 
 
 def _dicom_datetime(date_str, time_str):
+    """Parse DICOM date and time strings, returning ``None`` if either is invalid."""
     date_str = str(date_str).strip()
     time_str = str(time_str).strip()
     if not date_str or not time_str:
@@ -445,10 +448,12 @@ def read_seg_mask(seg_path, pet_geom, pet_img):
 # NORMALISATION (identical windows to prepare_data.py)
 # ======================
 def normalize_pet(pet, clip=PET_SUV_CLIP):
+    """Clip SUV values at ``clip`` and scale them to [0, 1]."""
     return np.clip(pet, 0.0, clip) / clip
 
 
 def normalize_ct(ct, hu_min=CT_HU_MIN, hu_max=CT_HU_MAX):
+    """Clip CT values to the configured HU window and scale them to [0, 1]."""
     return (np.clip(ct, hu_min, hu_max) - hu_min) / (hu_max - hu_min)
 
 
@@ -456,6 +461,7 @@ def normalize_ct(ct, hu_min=CT_HU_MIN, hu_max=CT_HU_MAX):
 # STUDY DISCOVERY
 # ======================
 def _pick_series(study_dir, prefix):
+    """Return sorted paths for study series whose directory starts with prefix."""
     hits = sorted(d for d in os.listdir(study_dir) if d.startswith(prefix + "_"))
     return [os.path.join(study_dir, h) for h in hits]
 
@@ -491,6 +497,7 @@ def scan_studies(dicom_root):
 
 
 def load_or_build_manifest(dicom_root, manifest_path, rebuild=False):
+    """Load a cached study manifest or scan the DICOM tree and write one."""
     if os.path.exists(manifest_path) and not rebuild:
         with open(manifest_path, "r") as f:
             manifest = json.load(f)
@@ -689,6 +696,7 @@ def convert_case(record, cfg):
 
 
 def _worker(args):
+    """Convert a ``(study_record, config)`` pair for multiprocessing."""
     record, cfg = args
     try:
         return convert_case(record, cfg)
@@ -705,6 +713,7 @@ def _worker(args):
 # SPLITS
 # ======================
 def collect_metas(out_dir):
+    """Read per-case metadata JSON files, reporting but skipping unreadable files."""
     metas = []
     for meta_path in sorted(glob.glob(os.path.join(out_dir, "*", META_NAME))):
         try:
@@ -803,6 +812,7 @@ def build_splits(out_dir, n_splits=3, seed=42, level="patient", splits_name=SPLI
 
 
 def write_metadata_csv(out_dir, metas):
+    """Write selected per-study conversion and QC fields to the metadata CSV."""
     fields = [
         "case_id", "patient_id", "study_date", "status", "pet_units", "suv_mode",
         "suv_ref_used", "patient_weight_kg", "weight_source", "injected_dose_bq",
@@ -825,6 +835,7 @@ def write_metadata_csv(out_dir, metas):
 # CLI
 # ======================
 def parse_args(argv=None):
+    """Build and parse the FDG preparation command-line arguments."""
     p = argparse.ArgumentParser(
         description="Convert the autoPET FDG PET/CT DICOM collection into the ./data2d slice format.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -864,6 +875,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    """Run the requested manifest scan, conversion, QC, and/or split stage."""
     args = parse_args(argv)
     os.makedirs(args.out_dir, exist_ok=True)
 

@@ -1,8 +1,16 @@
+"""CNN and ViT U-Net architectures for single- and dual-modality segmentation.
+
+The models operate on 2D NCHW image batches. Fusion variants accept CT and PET
+as separate tensors; single-stream models accept one tensor whose channel
+dimension may contain one modality or concatenated modalities.
+"""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .blocks import *
+from .blocks import AttentionBlock2D, ConvBlock2D, TransposeConvBlock2D
 from .vit_encoder import build_vit_encoder, vit_forward_tapped, build_bridge, vit_llrd_param_groups
+
 
 class BaseFusionUNet(nn.Module):
     """
@@ -13,6 +21,7 @@ class BaseFusionUNet(nn.Module):
     """
 
     def __init__(self):
+        """Initialize shared architecture settings used by fusion subclasses."""
         super().__init__()
         self.fusion_mode = None
         self.use_att = None
@@ -557,6 +566,7 @@ class _SEFuser(nn.Module):
     """
 
     def __init__(self, channels: int, reduction: int = 4):
+        """Create channel gates for two streams with ``channels`` each."""
         super().__init__()
         mid = max(channels // reduction, 8)
         self.gate = nn.Sequential(
@@ -569,6 +579,7 @@ class _SEFuser(nn.Module):
         )
 
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """Return the channel-gated sum of two equal-shaped feature tensors."""
         combined = torch.cat([a, b], dim=1)
         weights  = self.gate(combined).unsqueeze(-1).unsqueeze(-1)
         wa, wb   = weights.chunk(2, dim=1)
@@ -757,20 +768,18 @@ class EarlyIntermediateFusionUNet(BaseFusionUNet):
 
 
 class LateFusionUNet(nn.Module):
-    """
-    Late fusion wrapper for two UNet-style models.
+    """Fuse the output maps from two UNet-style models.
 
-    Assumptions:
-    - Both models return feature maps/logits of shape:
-        [B, C, H, W]
-    - Outputs have same spatial dimensions.
-    - You want to fuse AFTER both networks produce outputs.
+    Both models must return equal-shaped ``(B, C, H, W)`` tensors. ``concat``
+    learns a projection after channel concatenation; ``add`` sums the outputs;
+    ``avg`` averages them.
 
-    Fusion modes:
-    - concat  -> concatenate channels then fuse with conv
-    - add     -> element
-    -wise addition
-    - avg     -> average outputs
+    Args:
+        unet1: First model.
+        unet2: Second model.
+        out_channels: Number of channels expected from each model.
+        fusion_mode: One of ``concat``, ``add``, or ``avg``.
+        return_feats: Whether to request and include both models' features.
     """
 
     def __init__(
@@ -807,10 +816,11 @@ class LateFusionUNet(nn.Module):
             )
 
     def forward(self, x1, x2=None):
-        """
-        x1 : input for first UNet
-        x2 : input for second UNet
-             if None -> uses x1
+        """Fuse predictions for ``x1`` and ``x2`` (defaults to ``x1``).
+
+        Returns the fused output and either the feature pair or a duplicate of
+        the fused output when ``return_feats`` is false, preserving this
+        wrapper's existing tuple interface.
         """
 
         if x2 is None:
@@ -837,28 +847,27 @@ class LateFusionUNet(nn.Module):
 
 class Unet(nn.Module):
     """
-    2D UNet with optional attention, residual connections, PET adaptation.
+    2D U-Net with optional attention, residual connections, and bottleneck features.
 
-    This model follows the encoder-decoder design with skip connections. Optionally,
-    it integrates PET signals via adapters and supports multi-head outputs for
-    tumor and organ segmentation.
+    The encoder-decoder uses 2D convolutions and skip connections. Inputs and
+    logits use NCHW layout; this class does not implement multi-head outputs.
 
     Args:
         in_chans (int): Number of input channels. Default 1.
-        out_chans (int): Number of output channels for tumor head. Default 1.
+        out_chans (int): Number of output channels. Default 1.
         chans (int): Base number of feature channels. Default 32.
         num_pool_layers (int): Number of down/up sampling layers. Default 4.
         drop_prob (float): Dropout probability. Default 0.2.
         use_att (bool): Whether to include attention blocks. Default False.
         use_res (bool): Whether to use residual connections. Default False.
         leaky_negative_slope (float): Negative slope for LeakyReLU. Default 0.0.
+        return_feats (bool): Also return the bottleneck feature tensor.
 
     Example:
-        >>> model = Unet(in_chans=2, out_chans=1, multihead=True)
-        >>> x = torch.randn(1, 2, 64, 128, 128)
-        >>> tumor, organ = model(x)
-        >>> tumor.shape, organ.shape
-        (torch.Size([1, 1, 64, 128, 128]), torch.Size([1, 8, 64, 128, 128]))
+        >>> model = Unet(in_chans=2, out_chans=1)
+        >>> x = torch.randn(1, 2, 256, 256)
+        >>> model(x).shape
+        torch.Size([1, 1, 256, 256])
     """
     def __init__(self,
                 in_chans:int = 1,
@@ -910,8 +919,6 @@ class Unet(nn.Module):
         if use_att:
             self.conv_att = AttentionBlock2D(ch * 2)
 
-        self.cross_atts=nn.ModuleList()
-
         self.up_conv = nn.ModuleList()
         self.up_transpose_conv = nn.ModuleList()
 
@@ -929,16 +936,14 @@ class Unet(nn.Module):
 
 
     def forward(self, image: torch.Tensor):
-        """
-        Forward pass of the UNet.
+        """Compute logits for an NCHW image batch.
 
         Args:
-            image (torch.Tensor): Input tensor (N, in_chans, D, H, W).
+            image: Input tensor with shape ``(B, in_chans, H, W)``.
 
         Returns:
-            torch.Tensor or tuple(torch.Tensor, torch.Tensor):
-                - Tumor segmentation if multihead=False.
-                - Tuple (tumor, organ) if multihead=True.
+            Logits with shape ``(B, out_chans, H, W)``. If ``return_feats`` is
+            enabled, returns ``(logits, bottleneck_features)``.
         """
         stack = []
         output = image
@@ -947,10 +952,7 @@ class Unet(nn.Module):
         for idx, layer in enumerate(self.down_sample_layers):
             output = layer(output)
             if self.use_att:
-                if idx > 0:
-                    output = self.down_att_layers[idx](output)
-                else:
-                    output = self.down_att_layers[idx](output)
+                output = self.down_att_layers[idx](output)
             stack.append(output)
             output = F.avg_pool2d(output, kernel_size=2, stride=2)
 
@@ -968,11 +970,10 @@ class Unet(nn.Module):
             output = self.up_transpose_conv[idx](output)
 
             # Handle shape mismatch due to odd input dims
-            diff_d = skip_connection.shape[-3] - output.shape[-3]
             diff_h = skip_connection.shape[-2] - output.shape[-2]
             diff_w = skip_connection.shape[-1] - output.shape[-1]
-            if diff_d != 0 or diff_h != 0 or diff_w != 0:
-                output = F.pad(output, [0, diff_w, 0, diff_h, 0, diff_d], mode='reflect')
+            if diff_h != 0 or diff_w != 0:
+                output = F.pad(output, [0, diff_w, 0, diff_h], mode="reflect")
 
             # Concatenate with skip connection
             output = torch.cat([output, skip_connection], dim=1)
@@ -981,5 +982,5 @@ class Unet(nn.Module):
             if self.use_att:
                 output = self.up_att[idx](output)
 
-        tumor_out = self.out_conv(output)
-        return tumor_out, feat if self.return_feats else tumor_out
+        logits = self.out_conv(output)
+        return (logits, feat) if self.return_feats else logits

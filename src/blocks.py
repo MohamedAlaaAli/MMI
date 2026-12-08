@@ -1,8 +1,30 @@
+"""Reusable 2D convolutional blocks for the segmentation models.
+
+All blocks accept and return image features in ``(batch, channels, height,
+width)`` order. Spatial sizes are preserved by :class:`ConvBlock2D` and
+doubled by :class:`TransposeConvBlock2D`.
+"""
+
 import torch
 import torch.nn as nn
 
+
 class ConvBlock2D(nn.Module):
-    """2D Conv block: two conv layers + InstanceNorm + LeakyReLU + Dropout, optional residual."""
+    """Two-convolution feature block with an optional projected residual.
+
+    The convolution path applies two 3x3 convolutions. Instance normalization,
+    LeakyReLU, and spatial dropout follow the first convolution and the
+    residual sum. When enabled, the residual path uses a 1x1 convolution to
+    match the output channel count.
+
+    Args:
+        in_chans: Number of input feature channels.
+        out_chans: Number of output feature channels.
+        drop_prob: Dropout probability used after each activation.
+        use_res: Whether to add a projected residual connection.
+        leaky_negative_slope: Negative slope for the LeakyReLU activations.
+    """
+
     def __init__(self, in_chans, out_chans, drop_prob, use_res=True, leaky_negative_slope=0.0):
         super().__init__()
         self.use_res = use_res
@@ -25,14 +47,22 @@ class ConvBlock2D(nn.Module):
         )
 
     def forward(self, x):
+        """Transform ``(B, in_chans, H, W)`` features to ``(B, out_chans, H, W)``."""
+        features = self.layers(x)
         if self.use_res:
-            return self.out_layers(self.layers(x) + self.conv1x1(x))
-        else:
-            return self.out_layers(self.layers(x))
+            features = features + self.conv1x1(x)
+        return self.out_layers(features)
 
 
 class TransposeConvBlock2D(nn.Module):
-    """2D transpose conv block for upsampling: ConvTranspose2d + InstanceNorm + LeakyReLU."""
+    """Upsample feature maps by two using a 2x2 transposed convolution.
+
+    Args:
+        in_chans: Number of input feature channels.
+        out_chans: Number of output feature channels.
+        leaky_negative_slope: Negative slope for the LeakyReLU activation.
+    """
+
     def __init__(self, in_chans, out_chans, leaky_negative_slope=0.0):
         super().__init__()
         self.layers = nn.Sequential(
@@ -42,11 +72,23 @@ class TransposeConvBlock2D(nn.Module):
         )
 
     def forward(self, x):
+        """Map ``(B, in_chans, H, W)`` features to ``(B, out_chans, 2H, 2W)``."""
         return self.layers(x)
 
 
 class AttentionBlock2D(nn.Module):
-    """2D attention block: channel + spatial attention."""
+    """Combine spatial and channel attention for 2D feature maps.
+
+    Spatial attention is computed with a 1x1 convolution and gates each pixel.
+    Channel attention is computed from the global mean absolute activation for
+    each channel and gates each feature map. The two gated tensors are combined
+    with an element-wise maximum.
+
+    Args:
+        num_chans: Number of channels in the input feature map.
+        reduction: Reduction factor for the hidden channel-attention layer.
+    """
+
     def __init__(self, num_chans, reduction=2):
         super().__init__()
         self.C = num_chans
@@ -63,15 +105,18 @@ class AttentionBlock2D(nn.Module):
         self.conv = nn.Conv2d(self.C, 1, kernel_size=1, stride=1, padding=0, bias=False)
 
     def forward(self, x):
-        b, c, h, w = x.shape
+        """Return attended features with the same ``(B, C, H, W)`` shape as ``x``."""
+        batch_size, channels = x.shape[:2]
 
         # Spatial attention
-        sa = self.sig(self.conv(x))
-        x_sa = sa * x
+        spatial_attention = self.sig(self.conv(x))
+        spatial_features = spatial_attention * x
 
         # Channel attention
-        ca = torch.mean(torch.abs(x).reshape(b, c, -1), dim=2)  # (b, c)
-        ca = self.sig(self.fc_ch(ca)).reshape(b, c, 1, 1)       # (b, c, 1, 1)
-        x_ca = ca * x
+        channel_summary = torch.mean(torch.abs(x).flatten(start_dim=2), dim=2)
+        channel_attention = self.sig(self.fc_ch(channel_summary)).reshape(
+            batch_size, channels, 1, 1
+        )
+        channel_features = channel_attention * x
 
-        return torch.max(x_sa, x_ca)
+        return torch.max(spatial_features, channel_features)

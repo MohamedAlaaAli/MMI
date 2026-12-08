@@ -1,3 +1,5 @@
+"""Pretrained ViT setup, feature taps, and decoder utilities for U-Net models."""
+
 import timm
 import torch.nn as nn
 
@@ -59,6 +61,7 @@ def vit_forward_tapped(vit: nn.Module, x, tap_indices):
 
 
 def _is_no_decay(name: str, param) -> bool:
+    """Identify ViT parameters conventionally excluded from weight decay."""
     if param.ndim <= 1:
         return True
     return any(key in name for key in ("pos_embed", "cls_token", "reg_token"))

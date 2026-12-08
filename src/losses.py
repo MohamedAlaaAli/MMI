@@ -1,9 +1,14 @@
+"""Binary segmentation losses used by the training and auxiliary objectives."""
+
+import numpy as np
+from scipy import ndimage
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
 def _prepare_binary_target(target: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    """Validate binary labels and return class indices on the logits' device."""
     if logits.ndim < 3 or logits.shape[1] not in (1, 2):
         raise ValueError(
             f"Expected one- or two-channel segmentation logits, got {tuple(logits.shape)}"
@@ -26,9 +31,10 @@ def _prepare_binary_target(target: torch.Tensor, logits: torch.Tensor) -> torch.
 # ======================
 class DiceLoss(nn.Module):
     """
-    Soft Dice Loss for binary segmentation.
-    Returns negative dice (nnU-Net convention).
-    Optionally ignores images with empty ground truth masks.
+    Soft Dice loss for binary segmentation, optionally ignoring empty targets.
+
+    The returned scalar is ``1 - mean(Dice)``. One-channel logits use sigmoid;
+    two-channel logits use the foreground softmax probability.
     """
     def __init__(self, smooth=1e-5, ignore_empty=False):
         """
@@ -81,6 +87,7 @@ class DiceBCELoss(nn.Module):
     Uses BCE for one output channel and cross-entropy for two output channels.
     """
     def __init__(self, bce_weight=1.0, dice_weight=1.0, smooth=1e-5, ignore_empty=False):
+        """Set weights for the classification and Dice terms."""
         super().__init__()
         self.bce_weight = bce_weight
         self.dice_weight = dice_weight
@@ -88,6 +95,7 @@ class DiceBCELoss(nn.Module):
         self.bce_loss = nn.BCEWithLogitsLoss()
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor):
+        """Combine foreground Dice with BCE or cross-entropy from logits."""
         target = _prepare_binary_target(target, pred)
         dice = self.dice_loss(pred, target)
         if pred.shape[1] == 1:
@@ -100,7 +108,17 @@ class DiceBCELoss(nn.Module):
 
 
 class FocalTverskyLoss(nn.Module):
+    """Focal Tversky loss for one- or two-channel binary segmentation logits.
+
+    Args:
+        alpha: Weight for false positives in the Tversky denominator.
+        beta: Weight for false negatives in the Tversky denominator.
+        gamma: Focal exponent applied to ``1 - Tversky``.
+        smooth: Stabilizing constant added to the numerator and denominator.
+    """
+
     def __init__(self, alpha=0.3, beta=0.7, gamma=4.0 / 3.0, smooth=1e-6):
+        """Store Tversky weights and focal parameters."""
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -108,6 +126,7 @@ class FocalTverskyLoss(nn.Module):
         self.smooth = smooth
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor):
+        """Return the mean focal Tversky loss over the batch."""
         target = _prepare_binary_target(target, logits)
         if logits.shape[1] == 1:
             probabilities = torch.sigmoid(logits[:, 0])
@@ -130,7 +149,14 @@ class FocalTverskyLoss(nn.Module):
 
 
 class BoundaryDoULoss(nn.Module):
+    """Combine boundary-aware DoU loss with focal Tversky loss.
+
+    One-channel logits use the binary sigmoid path; ``n_classes`` applies to
+    the optional multi-channel path.
+    """
+
     def __init__(self, n_classes=2):
+        """Initialize the class count and equally weighted loss components."""
         super(BoundaryDoULoss, self).__init__()
         self.n_classes = n_classes
         self.boundary_weight = 0.5
@@ -138,9 +164,11 @@ class BoundaryDoULoss(nn.Module):
         self.focal_tversky_loss = FocalTverskyLoss()
 
     def _one_hot_encoder(self, input_tensor):
+        """Convert ``(B, H, W)`` class indices to ``(B, C, H, W)`` masks."""
         return F.one_hot(input_tensor.long(), num_classes=self.n_classes).permute(0, 3, 1, 2).float()
 
     def _adaptive_size(self, score, target):
+        """Compute the adaptive boundary-overlap loss for one class."""
         target = target.to(dtype=score.dtype)
         kernel = torch.tensor(
             [[0, 1, 0], [1, 1, 1], [0, 1, 0]],
@@ -165,6 +193,7 @@ class BoundaryDoULoss(nn.Module):
         return loss
 
     def forward_components(self, inputs, target):
+        """Return boundary, focal-Tversky, and combined scalar loss terms."""
         if inputs.ndim != 4:
             raise ValueError(f"Expected 4D logits [B, C, H, W], got {tuple(inputs.shape)}")
 
@@ -211,17 +240,15 @@ class BoundaryDoULoss(nn.Module):
         }
 
     def forward(self, inputs, target):
+        """Return the combined loss used for optimization."""
         return self.forward_components(inputs, target)["combined"]
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import numpy as np
-
-from scipy import ndimage
-
-
 class MultiLesionCentroidLoss2D(nn.Module):
+    """Measure predicted-vs-target lesion centroids in size-specific ROIs.
+
+    Ground-truth connected components are grouped as small, medium, or large
+    by pixel area. Predictions are expected to be foreground probabilities.
+    """
 
     def __init__(
         self,
@@ -230,6 +257,7 @@ class MultiLesionCentroidLoss2D(nn.Module):
         roi_radius=8,
         eps=1e-6,
     ):
+        """Set lesion-size thresholds, ROI dilation radius, and epsilon."""
         super().__init__()
 
         self.small_max_area = small_max_area
@@ -240,14 +268,15 @@ class MultiLesionCentroidLoss2D(nn.Module):
         self.categories = ["small", "medium", "large"]
 
     def forward(self, pred, target):
-        """
-        pred:   [B, 1, H, W] foreground probabilities
-        target: [B, 1, H, W] binary masks
+        """Return centroid losses, lesion ROIs, and per-size lesion counts.
+
+        Args:
+            pred: Foreground probabilities with shape ``(B, 1, H, W)``.
+            target: Binary masks with the same shape as ``pred``.
 
         Returns:
-            losses: dict of centroid losses by lesion size
-            roi_masks: dict of spatial masks by lesion size
-            counts: number of lesions per category
+            Tuple of per-category loss scalars, boolean ROI masks, and lesion
+            counts for small, medium, and large ground-truth components.
         """
 
         if pred.ndim != 4 or pred.shape[1] != 1:

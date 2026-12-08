@@ -14,6 +14,10 @@ import torch.nn.functional as F
 from .blocks import ConvBlock2D, TransposeConvBlock2D, AttentionBlock2D
 
 def shuffle_patches(x, patch=16, generator=None):
+    """Shuffle non-overlapping patches independently for each input sample.
+
+    Any bottom/right remainder smaller than a full patch is left unchanged.
+    """
     b, c, h, w = x.shape
     gh, gw = h // patch, w // patch
     if gh == 0 or gw == 0:
@@ -313,6 +317,7 @@ class MirrorUNet(nn.Module):
 
     # -- Phi(.) --------------------------------------------------------------
     def transform_ct(self, ct):
+        """Apply the configured self-supervision transform to CT input."""
         if self.self_supervision == "shuffle":
             return shuffle_patches(ct, self.shuffle_patch)
         if self.self_supervision == "noise":
