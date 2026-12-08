@@ -173,6 +173,8 @@ def get_dataloaders(
         shuffle=True,  # deterministic due to generator
         num_workers=num_workers,
         pin_memory=True,
+        persistent_workers=num_workers > 0,
+        prefetch_factor=8 if num_workers > 0 else None,
         generator=g
     )
 

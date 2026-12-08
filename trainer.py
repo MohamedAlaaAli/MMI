@@ -1,6 +1,7 @@
 import os
 import random
 import json
+import math
 
 import numpy as np
 import wandb
@@ -13,9 +14,10 @@ from torchinfo import summary
 import torchvision
 
 from dataloaders import get_dataloaders
-from losses import DiceBCELoss
+from losses import BoundaryDoULoss, DiceBCELoss
 from metrics import BatchSegmentationMetrics
 from unet import *
+from mirror_unet import MirrorUNet
 
 
 class Trainer:
@@ -37,20 +39,67 @@ class Trainer:
 
         self.fusion = self.config["model"].get("fusion", "none")
 
-        if self.fusion == "intermediate":
-            self.model = IntermediateFusionUNet(
-                in_chans_ct=self.config["model"].get("in_chans_ct", 1),
-                in_chans_pet=self.config["model"].get("in_chans_pet", 1),
-                out_chans=self.config["model"].get("out_chans", 1),
-                chans=self.config["model"].get("chans", 32),
-                num_pool_layers=self.config["model"].get("num_pool_layers", 4),
-                drop_prob=self.config["model"].get("drop_prob", 0.2),
-                use_att=self.config["model"].get("use_att", False),
-                use_res=self.config["model"].get("use_res", False),
-                fusion_mode=self.config["model"].get("fusion_mode", "concat"),
-                fuse_skips=self.config["model"].get("fuse_skips", True),
+        # Mirror U-Net is multimodal *fission*, so it is selected by model name
+        # and deliberately kept off the `fusion` taxonomy below. It reuses the
+        # two-input (ct, pet) data path; its auxiliary heads are training-only
+        # and never reach the eval/metrics path.
+        if self.config["model"].get("name") == "MirrorUNet":
+            mirror_cfg = self.config["model"]
+            self.model = MirrorUNet(
+                in_chans_ct=mirror_cfg.get("in_chans_ct", 1),
+                in_chans_pet=mirror_cfg.get("in_chans_pet", 1),
+                out_chans=mirror_cfg.get("out_chans", 1),
+                chans=mirror_cfg.get("chans", 32),
+                num_pool_layers=mirror_cfg.get("num_pool_layers", 4),
+                drop_prob=mirror_cfg.get("drop_prob", 0.2),
+                use_att=mirror_cfg.get("use_att", False),
+                use_res=mirror_cfg.get("use_res", False),
+                self_supervision=mirror_cfg.get("self_supervision", "shuffle"),
+                shuffle_patch=mirror_cfg.get("shuffle_patch", 16),
+                noise_sigma=mirror_cfg.get("noise_sigma", 0.1),
+                use_bottleneck_decoder=mirror_cfg.get("use_bottleneck_decoder", True),
+                use_classifier=mirror_cfg.get("use_classifier", True),
+                shared_sees_clean_ct=mirror_cfg.get("shared_sees_clean_ct", True),
+                lambda_seg=mirror_cfg.get("lambda_seg", 1.0),
+                lambda_rec=mirror_cfg.get("lambda_rec", 2e-4),
+                lambda_class=mirror_cfg.get("lambda_class", 2e-3),
             ).to(self.device)
-            self.model_name = "IntermediateFusionUNet"
+            self.model_name = "MirrorUNet"
+
+        elif self.fusion == "intermediate":
+            if self.config["model"].get("encoder", "cnn") == "vit":
+                vit_cfg = self.config["model"].get("vit", {})
+                self.model = IntermediateFusionViTUNet(
+                    in_chans_ct=self.config["model"].get("in_chans_ct", 1),
+                    in_chans_pet=self.config["model"].get("in_chans_pet", 1),
+                    out_chans=self.config["model"].get("out_chans", 1),
+                    chans=self.config["model"].get("chans", 32),
+                    num_pool_layers=self.config["model"].get("num_pool_layers", 4),
+                    drop_prob=self.config["model"].get("drop_prob", 0.2),
+                    use_att=self.config["model"].get("use_att", False),
+                    use_res=self.config["model"].get("use_res", False),
+                    fusion_mode=self.config["model"].get("fusion_mode", "concat"),
+                    vit_name=vit_cfg.get("name", "vit_base_patch16_224.augreg_in21k"),
+                    img_size=vit_cfg.get("img_size", 256),
+                    freeze_blocks=vit_cfg.get("freeze_blocks", 8),
+                    tap_indices=vit_cfg.get("tap_indices"),
+                    drop_path_rate=vit_cfg.get("drop_path_rate", 0.1),
+                ).to(self.device)
+                self.model_name = "IntermediateFusionViTUNet"
+            else:
+                self.model = IntermediateFusionUNet(
+                    in_chans_ct=self.config["model"].get("in_chans_ct", 1),
+                    in_chans_pet=self.config["model"].get("in_chans_pet", 1),
+                    out_chans=self.config["model"].get("out_chans", 1),
+                    chans=self.config["model"].get("chans", 32),
+                    num_pool_layers=self.config["model"].get("num_pool_layers", 4),
+                    drop_prob=self.config["model"].get("drop_prob", 0.2),
+                    use_att=self.config["model"].get("use_att", False),
+                    use_res=self.config["model"].get("use_res", False),
+                    fusion_mode=self.config["model"].get("fusion_mode", "concat"),
+                    fuse_skips=self.config["model"].get("fuse_skips", True),
+                ).to(self.device)
+                self.model_name = "IntermediateFusionUNet"
 
         elif self.fusion == "early_intermediate":
             self.model = EarlyIntermediateFusionUNet(
@@ -77,7 +126,7 @@ class Trainer:
                 )
             ModelClass = globals()[self.model_name]
 
-            self.model = ModelClass(
+            model_kwargs = dict(
                 in_chans=self.config["model"].get("in_chans", 1),
                 out_chans=self.config["model"].get("out_chans", 1),
                 chans=self.config["model"].get("chans", 32),
@@ -85,21 +134,25 @@ class Trainer:
                 drop_prob=self.config["model"].get("drop_prob", 0.2),
                 use_att=self.config["model"].get("use_att", False),
                 use_res=self.config["model"].get("use_res", False),
-            ).to(self.device)
+                return_feats=self.config["model"].get("return_feats", False),
+            )
+            if self.model_name == "ViTUNet":
+                vit_cfg = self.config["model"].get("vit", {})
+                model_kwargs.update(
+                    vit_name=vit_cfg.get("name", "vit_base_patch16_224.augreg_in21k"),
+                    img_size=vit_cfg.get("img_size", 256),
+                    freeze_blocks=vit_cfg.get("freeze_blocks", 8),
+                    tap_indices=vit_cfg.get("tap_indices"),
+                    drop_path_rate=vit_cfg.get("drop_path_rate", 0.1),
+                )
+
+            self.model = ModelClass(**model_kwargs).to(self.device)
 
             if self.fusion == "late":
                 model_pet = self.model
-                model_ct = ModelClass(
-                    in_chans=self.config["model"].get("in_chans", 1),
-                    out_chans=self.config["model"].get("out_chans", 1),
-                    chans=self.config["model"].get("chans", 32),
-                    num_pool_layers=self.config["model"].get("num_pool_layers", 4),
-                    drop_prob=self.config["model"].get("drop_prob", 0.2),
-                    use_att=self.config["model"].get("use_att", False),
-                    use_res=self.config["model"].get("use_res", False),
-                ).to(self.device)
+                model_ct = ModelClass(**model_kwargs).to(self.device)
                 self.model = LateFusionUNet(
-                    model_pet, model_ct, 1, fusion_mode="avg"
+                    model_pet, model_ct, 1, fusion_mode="avg", return_feats=True
                 ).to(self.device)
 
         # -----------------------------
@@ -122,16 +175,84 @@ class Trainer:
 
         if self.loss_name == "DiceBCELoss":
             self.criterion = DiceBCELoss().to(self.device)
+        elif self.loss_name == "BoundaryDoULoss":
+            # n_classes only matters for multi-channel logits. Every model here
+            # emits out_chans=1, so BoundaryDoULoss takes its sigmoid branch and
+            # the argument is inert -- kept to match the reference call.
+            self.criterion = BoundaryDoULoss(n_classes=2).to(self.device)
         else:
             raise ValueError(f"Unknown loss {self.loss_name}")
 
         # -----------------------------
-        # Optimizer
+        # Optimizer + scheduler
         # -----------------------------
-        self.optimizer = optim.Adam(
-            self.model.parameters(),
-            lr=self.config.get("lr", 1e-5),
-        )
+        if isinstance(self.model, LateFusionUNet):
+            has_param_groups = hasattr(self.model.unet1, "get_param_groups") and hasattr(
+                self.model.unet2, "get_param_groups"
+            )
+        else:
+            has_param_groups = hasattr(self.model, "get_param_groups")
+
+        self.scheduler = None
+
+        if has_param_groups:
+            opt_cfg = self.config.get("optimizer", {})
+            llrd_kwargs = dict(
+                vit_lr=opt_cfg.get("vit_lr", 1e-5),
+                decoder_lr=opt_cfg.get("decoder_lr", 1e-4),
+                llrd_decay=opt_cfg.get("llrd_decay", 0.75),
+                weight_decay=opt_cfg.get("weight_decay", 0.05),
+            )
+
+            if isinstance(self.model, LateFusionUNet):
+                param_groups = self.model.unet1.get_param_groups(
+                    **llrd_kwargs
+                ) + self.model.unet2.get_param_groups(**llrd_kwargs)
+
+                fusion_named = [
+                    (n, p) for n, p in self.model.named_parameters() if n.startswith("fusion.")
+                ]
+                decay = [p for n, p in fusion_named if p.requires_grad and p.ndim > 1]
+                no_decay = [p for n, p in fusion_named if p.requires_grad and p.ndim <= 1]
+                if decay:
+                    param_groups.append(
+                        {"params": decay, "lr": llrd_kwargs["decoder_lr"],
+                         "weight_decay": llrd_kwargs["weight_decay"]}
+                    )
+                if no_decay:
+                    param_groups.append(
+                        {"params": no_decay, "lr": llrd_kwargs["decoder_lr"], "weight_decay": 0.0}
+                    )
+            else:
+                param_groups = self.model.get_param_groups(**llrd_kwargs)
+
+            betas = tuple(opt_cfg.get("betas", [0.9, 0.999]))
+            self.optimizer = optim.AdamW(param_groups, betas=betas)
+
+            epochs = self.config["training"].get("epochs", 50)
+            total_steps = max(1, epochs * len(self.train_loader))
+            warmup_steps = max(1, round(opt_cfg.get("warmup_ratio", 0.05) * total_steps))
+            min_lr = opt_cfg.get("min_lr", 1e-6)
+
+            def make_lr_lambda(peak_lr):
+                min_ratio = min_lr / peak_lr
+
+                def lr_lambda(step):
+                    if step < warmup_steps:
+                        return (step + 1) / warmup_steps
+                    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+                    cosine = 0.5 * (1 + math.cos(math.pi * progress))
+                    return min_ratio + (1 - min_ratio) * cosine
+
+                return lr_lambda
+
+            lr_lambdas = [make_lr_lambda(g["lr"]) for g in self.optimizer.param_groups]
+            self.scheduler = optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda=lr_lambdas)
+        else:
+            self.optimizer = optim.Adam(
+                self.model.parameters(),
+                lr=self.config.get("lr", 1e-5),
+            )
 
         # -----------------------------
         # WandB
@@ -144,20 +265,49 @@ class Trainer:
         wandb.watch(self.model, log="all", log_freq=50)
 
         # Log model summary — dual-input for intermediate fusion
-        input_shape = self.config["training"].get("input_shape", [1, 1, 256, 256])
-        if self.fusion in ("intermediate", "early_intermediate"):
-            dummy_ct  = torch.randn(*input_shape).to(self.device)
-            dummy_pet = torch.randn(*input_shape).to(self.device)
-            model_summary_str = str(summary(self.model, input_data=(dummy_ct, dummy_pet)))
-        else:
-            dummy_input = torch.randn(*input_shape).to(self.device)
-            model_summary_str = str(summary(self.model, input_data=dummy_input))
+        # input_shape = self.config["training"].get("input_shape", [1, 1, 256, 256])
+        # if self.fusion in ("intermediate", "early_intermediate", "late"):
+        #     dummy_ct  = torch.randn(*input_shape).to(self.device)
+        #     dummy_pet = torch.randn(*input_shape).to(self.device)
+        #     model_summary_str = str(summary(self.model, input_data=(dummy_ct, dummy_pet)))
+        # else:
+        #     dummy_input = torch.randn(*input_shape).to(self.device)
+        #     model_summary_str = str(summary(self.model, input_data=dummy_input))
 
-        print(model_summary_str)
-        wandb.log({"model_summary": wandb.Html(model_summary_str.replace("\n", "<br>"))})
+        # print(model_summary_str)
+        # wandb.log({"model_summary": wandb.Html(model_summary_str.replace("\n", "<br>"))})
 
-        self.save_best_dir = self.config.get("ckpt_dir", "ckpts_fold_2")
+        log_cfg = self.config.get("logging", {})
+        self.save_best_dir = log_cfg.get("ckpt_dir") or self.config.get("ckpt_dir", "ckpts")
         os.makedirs(self.save_best_dir, exist_ok=True)
+
+        # The checkpoint name must be unique per run: model_name alone collides
+        # across folds, and across fusion variants that share a model class
+        # (early and late ViT fusion are both "ViTUNet").
+        run_tag = log_cfg.get("experiment_name") or "_".join(
+            part
+            for part in (
+                self.model_name,
+                self.fusion if self.fusion != "none" else None,
+                f"fold_{self.config['dataset'].get('fold', 0)}",
+            )
+            if part
+        )
+        self.save_best_path = os.path.join(self.save_best_dir, f"{run_tag}_best_model.pth")
+        print(f"Best-model checkpoint path: {self.save_best_path}")
+
+    def _compute_loss(self, out, y):
+        """Return (loss, components) where components is None for scalar losses.
+
+        BoundaryDoULoss is a weighted sum of a boundary term and a focal-Tversky
+        term; `forward_components` exposes both so they can be logged separately
+        without changing what is optimized (`combined` is exactly what
+        `forward` returns).
+        """
+        if isinstance(self.criterion, BoundaryDoULoss):
+            components = self.criterion.forward_components(out.float(), y)
+            return components["combined"], components
+        return self.criterion(out, y), None
 
     def _forward(self, x):
         """
@@ -165,11 +315,14 @@ class Trainer:
         For late, intermediate, and early_intermediate fusion, x is expected to have shape
         [B, 2, H, W] with channel 0 = PET and channel 1 = CT.
         """
-        if self.fusion in ("late", "intermediate", "early_intermediate"):
+        if (self.fusion in ("late", "intermediate", "early_intermediate")
+                or self.model_name == "MirrorUNet"):
             x_pet = x[:, 0:1, ...]
             x_ct  = x[:, 1:2, ...]
-            return self.model(x_ct, x_pet)
-        return self.model(x)
+            out = self.model(x_ct, x_pet)
+        else:
+            out = self.model(x)
+        return out[0] if isinstance(out, tuple) else out
 
 
     def train_one_epoch(self, epoch):
@@ -188,15 +341,23 @@ class Trainer:
 
             self.optimizer.zero_grad()
             out = self._forward(x)
-            loss = self.criterion(out, y)
+            loss, loss_components = self._compute_loss(out, y)
+            if self.model_name == "MirrorUNet":
+                loss = self.model.mirror_loss(loss, y)
             loss.backward()
             self.optimizer.step()
+            if self.scheduler is not None:
+                self.scheduler.step()
             running_loss += loss.item()
 
             loop.set_postfix({"loss": f"{loss.item():.4f}"})
 
             if batch_idx % 10 == 0:
-                wandb.log({"train_loss": loss.item(), "epoch": epoch})
+                log_dict = {"train_loss": loss.item(), "epoch": epoch}
+                if loss_components is not None:
+                    log_dict["train_boundary_dou_loss"] = loss_components["boundary_dou"].item()
+                    log_dict["train_focal_tversky_loss"] = loss_components["focal_tversky"].item()
+                wandb.log(log_dict)
 
         return running_loss / len(self.train_loader)
 
@@ -204,6 +365,7 @@ class Trainer:
     def validate(self, epoch):
         self.model.eval()
         val_loss = 0.0
+        val_boundary_dou, val_focal_tversky = 0.0, 0.0
         metrics = BatchSegmentationMetrics()
 
         dice_sum, prec_sum, rec_sum, hd95_sum = 0.0, 0.0, 0.0, 0.0
@@ -215,9 +377,15 @@ class Trainer:
             x, y = x.to(self.device), y.to(self.device)
             out = self._forward(x)
 
-            loss = self.criterion(out, y)
+            loss, loss_components = self._compute_loss(out, y)
             val_loss += loss.item()
+            if loss_components is not None:
+                val_boundary_dou += loss_components["boundary_dou"].item()
+                val_focal_tversky += loss_components["focal_tversky"].item()
 
+            # out_chans is 1 everywhere in this repo, so the foreground decision
+            # is sigmoid > 0.5. The reference's argmax applies only to
+            # two-channel logits and would be all-background here.
             pred_bin = (torch.sigmoid(out) > 0.5).long()
             batch_metrics = metrics.compute_all(pred_bin.cpu(), y.cpu())
 
@@ -236,6 +404,9 @@ class Trainer:
         }
 
         log_dict = {"val_loss": val_loss, "epoch": epoch}
+        if isinstance(self.criterion, BoundaryDoULoss):
+            log_dict["val_boundary_dou_loss"] = val_boundary_dou / n_batches
+            log_dict["val_focal_tversky_loss"] = val_focal_tversky / n_batches
         log_dict.update(metric_dict)
         wandb.log(log_dict)
 
@@ -267,10 +438,7 @@ class Trainer:
             if val_loss < best_val:
                 best_val = val_loss
                 no_improve_counter = 0
-                torch.save(
-                    self.model.state_dict(),
-                    f"{self.save_best_dir}/{self.model_name}_best_model.pth",
-                )
+                torch.save(self.model.state_dict(), self.save_best_path)
                 print("Saved best model!")
             else:
                 no_improve_counter += 1

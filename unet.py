@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from blocks import *
+from vit_encoder import build_vit_encoder, vit_forward_tapped, build_bridge, vit_llrd_param_groups
 
 class BaseFusionUNet(nn.Module):
     """
@@ -254,6 +255,298 @@ class IntermediateFusionUNet(BaseFusionUNet):
         return self.out_conv(x)
 
 
+class ViTUNet(BaseFusionUNet):
+    """
+    ViT encoder + existing conv decoder, for single-stream use, early fusion
+    (via in_chans=2), and as the per-modality submodel for late fusion.
+
+    Architecture:
+        - Conv stem on raw pixels supplies the finest-resolution skip (a patchified
+          ViT has no sub-patch detail).
+        - Pretrained timm ViT supplies the remaining (num_pool_layers - 1) skips
+          plus the bottleneck, tapped at `tap_indices` and bridged (1x1 channel
+          projection at the native 16x16 grid, then chained 2x upsampling) to the
+          same (channel, resolution) pairs the CNN `Unet` encoder would produce.
+        - Decoder is the same TransposeConvBlock2D/ConvBlock2D/AttentionBlock2D
+          stack used elsewhere in this file (built via `_build_decoder`).
+
+    Args:
+        in_chans     (int)  : Input channels (2 for early-fusion CT+PET concat). Default 1.
+        out_chans    (int)  : Output channels.        Default 1.
+        chans        (int)  : Base feature channels.  Default 32.
+        num_pool_layers (int): Decoder depth; must equal len(tap_indices). Default 4.
+        drop_prob    (float): Dropout probability for the stem/decoder convs. Default 0.2.
+        use_att      (bool) : Attention blocks in the decoder. Default False.
+        use_res      (bool) : Residual connections in the stem/decoder convs. Default False.
+        leaky_negative_slope (float): LeakyReLU slope. Default 0.0.
+        vit_name     (str)  : timm model name. Default "vit_base_patch16_224.augreg_in21k".
+        img_size     (int)  : Input resolution passed to timm (pos_embed is interpolated). Default 256.
+        freeze_blocks(int)  : Number of leading ViT blocks frozen. Default 8.
+        tap_indices  (list) : ViT block indices tapped for skips/bottleneck, shallow->deep.
+                              Default [2, 5, 8, 11].
+        drop_path_rate (float): Stochastic depth rate on trainable blocks. Default 0.1.
+        return_feats (bool) : Also return the bottleneck features. Default False.
+    """
+
+    def __init__(
+        self,
+        in_chans: int = 1,
+        out_chans: int = 1,
+        chans: int = 32,
+        num_pool_layers: int = 4,
+        drop_prob: float = 0.2,
+        use_att: bool = False,
+        use_res: bool = False,
+        leaky_negative_slope: float = 0.0,
+        vit_name: str = "vit_base_patch16_224.augreg_in21k",
+        img_size: int = 256,
+        freeze_blocks: int = 8,
+        tap_indices: list = None,
+        drop_path_rate: float = 0.1,
+        return_feats: bool = False,
+    ):
+        super().__init__()
+
+        tap_indices = [2, 5, 8, 11] if tap_indices is None else list(tap_indices)
+        if len(tap_indices) != num_pool_layers:
+            raise ValueError(
+                f"len(tap_indices)={len(tap_indices)} must equal num_pool_layers={num_pool_layers}"
+            )
+
+        self.num_pool_layers = num_pool_layers
+        self.use_att = use_att
+        self.use_res = use_res
+        self.tap_indices = tap_indices
+        self.freeze_blocks = freeze_blocks
+        self.return_feats = return_feats
+
+        enc_chans = [chans * (2 ** i) for i in range(num_pool_layers)]
+        bottleneck_chans = enc_chans[-1] * 2
+
+        self.stem = ConvBlock2D(in_chans, chans, drop_prob, use_res, leaky_negative_slope)
+
+        self.vit = build_vit_encoder(vit_name, img_size, in_chans, freeze_blocks, drop_path_rate)
+        embed_dim = self.vit.embed_dim
+
+        # tap_indices[0] (shallowest) -> enc_chans[1] skip, ..., last tap -> bottleneck
+        target_chans = enc_chans[1:] + [bottleneck_chans]
+        self.bridges = nn.ModuleList([
+            build_bridge(embed_dim, c, num_pool_layers - 1 - i, leaky_negative_slope)
+            for i, c in enumerate(target_chans)
+        ])
+
+        self.up_transpose_conv, self.up_conv, self.up_att = self._build_decoder(
+            bottleneck_chans, enc_chans, drop_prob, leaky_negative_slope
+        )
+        self.out_conv = nn.Conv2d(enc_chans[0], out_chans, kernel_size=1)
+
+    def forward(self, x: torch.Tensor):
+        """
+        Args:
+            x : (B, in_chans, H, W)
+
+        Returns:
+            (B, out_chans, H, W), or (out, feat) if return_feats=True where feat
+            is the bottleneck representation.
+        """
+        stem_skip = self.stem(x)
+
+        tapped = vit_forward_tapped(self.vit, x, self.tap_indices)
+        bridged = [bridge(t) for bridge, t in zip(self.bridges, tapped)]
+
+        bottleneck = bridged[-1]
+        skips = [stem_skip] + bridged[:-1]  # shallow -> deep, len == num_pool_layers
+        if self.return_feats:
+            feat = bottleneck
+
+        decoder_skips = list(reversed(skips))  # deep -> shallow, matches up_* ordering
+        out = bottleneck
+        for idx in range(self.num_pool_layers):
+            skip = decoder_skips[idx]
+            out = self.up_transpose_conv[idx](out)
+
+            dh = skip.shape[-2] - out.shape[-2]
+            dw = skip.shape[-1] - out.shape[-1]
+            if dh or dw:
+                out = F.pad(out, [0, dw, 0, dh], mode="reflect")
+
+            out = torch.cat([out, skip], dim=1)
+            out = self.up_conv[idx](out)
+            if self.use_att:
+                out = self.up_att[idx](out)
+
+        out = self.out_conv(out)
+        return (out, feat) if self.return_feats else out
+
+    def get_param_groups(
+        self,
+        vit_lr: float = 1e-5,
+        decoder_lr: float = 1e-4,
+        llrd_decay: float = 0.75,
+        weight_decay: float = 0.05,
+    ) -> list:
+        """AdamW param groups: LLRD over the ViT, flat `decoder_lr` for everything else."""
+        groups = vit_llrd_param_groups(self.vit, self.freeze_blocks, vit_lr, llrd_decay, weight_decay)
+
+        decoder_named = [(n, p) for n, p in self.named_parameters() if not n.startswith("vit.")]
+        decay = [p for n, p in decoder_named if p.requires_grad and p.ndim > 1]
+        no_decay = [p for n, p in decoder_named if p.requires_grad and p.ndim <= 1]
+        if decay:
+            groups.append({"params": decay, "lr": decoder_lr, "weight_decay": weight_decay})
+        if no_decay:
+            groups.append({"params": no_decay, "lr": decoder_lr, "weight_decay": 0.0})
+        return groups
+
+
+class IntermediateFusionViTUNet(BaseFusionUNet):
+    """
+    Intermediate fusion variant of ViTUNet for CT + PET inputs.
+
+    Two independent (conv stem + ViT + bridge) encoders, one per modality, fused
+    at each of the `num_pool_layers` skip levels and the bottleneck using the same
+    `_build_fuser`/`_fuse` utilities `IntermediateFusionUNet` uses, then a single
+    shared decoder (built via `_build_decoder`).
+
+    Fusion strategies: see `BaseFusionUNet._build_fuser` (concat/add/avg/attention).
+
+    Args mirror `IntermediateFusionUNet` plus the ViT-specific knobs from `ViTUNet`.
+    """
+
+    def __init__(
+        self,
+        in_chans_ct: int = 1,
+        in_chans_pet: int = 1,
+        out_chans: int = 1,
+        chans: int = 32,
+        num_pool_layers: int = 4,
+        drop_prob: float = 0.2,
+        use_att: bool = False,
+        use_res: bool = False,
+        leaky_negative_slope: float = 0.0,
+        fusion_mode: str = "concat",
+        vit_name: str = "vit_base_patch16_224.augreg_in21k",
+        img_size: int = 256,
+        freeze_blocks: int = 8,
+        tap_indices: list = None,
+        drop_path_rate: float = 0.1,
+    ):
+        super().__init__()
+
+        tap_indices = [2, 5, 8, 11] if tap_indices is None else list(tap_indices)
+        if len(tap_indices) != num_pool_layers:
+            raise ValueError(
+                f"len(tap_indices)={len(tap_indices)} must equal num_pool_layers={num_pool_layers}"
+            )
+
+        self.num_pool_layers = num_pool_layers
+        self.fusion_mode = fusion_mode.lower()
+        self.use_att = use_att
+        self.use_res = use_res
+        self.tap_indices = tap_indices
+        self.freeze_blocks = freeze_blocks
+
+        enc_chans = [chans * (2 ** i) for i in range(num_pool_layers)]
+        bottleneck_chans = enc_chans[-1] * 2
+
+        self.ct_stem = ConvBlock2D(in_chans_ct, chans, drop_prob, use_res, leaky_negative_slope)
+        self.pet_stem = ConvBlock2D(in_chans_pet, chans, drop_prob, use_res, leaky_negative_slope)
+
+        self.ct_vit = build_vit_encoder(vit_name, img_size, in_chans_ct, freeze_blocks, drop_path_rate)
+        self.pet_vit = build_vit_encoder(vit_name, img_size, in_chans_pet, freeze_blocks, drop_path_rate)
+        embed_dim = self.ct_vit.embed_dim
+
+        target_chans = enc_chans[1:] + [bottleneck_chans]
+        self.ct_bridges = nn.ModuleList([
+            build_bridge(embed_dim, c, num_pool_layers - 1 - i, leaky_negative_slope)
+            for i, c in enumerate(target_chans)
+        ])
+        self.pet_bridges = nn.ModuleList([
+            build_bridge(embed_dim, c, num_pool_layers - 1 - i, leaky_negative_slope)
+            for i, c in enumerate(target_chans)
+        ])
+
+        self.bottleneck_fuser = self._build_fuser(bottleneck_chans, fusion_mode)
+        self.skip_fusers = nn.ModuleList([
+            self._build_fuser(c, fusion_mode) for c in reversed(enc_chans)
+        ])
+
+        self.up_transpose_conv, self.up_conv, self.up_att = self._build_decoder(
+            bottleneck_chans, enc_chans, drop_prob, leaky_negative_slope
+        )
+        self.out_conv = nn.Conv2d(enc_chans[0], out_chans, kernel_size=1)
+
+    def forward(self, ct: torch.Tensor, pet: torch.Tensor = None) -> torch.Tensor:
+        """
+        Args:
+            ct  : (B, in_chans_ct,  H, W)
+            pet : (B, in_chans_pet, H, W) — if None, ct is reused.
+
+        Returns:
+            (B, out_chans, H, W)
+        """
+        if pet is None:
+            pet = ct
+
+        ct_stem_skip = self.ct_stem(ct)
+        pet_stem_skip = self.pet_stem(pet)
+
+        ct_tapped = vit_forward_tapped(self.ct_vit, ct, self.tap_indices)
+        pet_tapped = vit_forward_tapped(self.pet_vit, pet, self.tap_indices)
+
+        ct_bridged = [bridge(t) for bridge, t in zip(self.ct_bridges, ct_tapped)]
+        pet_bridged = [bridge(t) for bridge, t in zip(self.pet_bridges, pet_tapped)]
+
+        ct_bn, pet_bn = ct_bridged[-1], pet_bridged[-1]
+        ct_skips = [ct_stem_skip] + ct_bridged[:-1]
+        pet_skips = [pet_stem_skip] + pet_bridged[:-1]
+
+        x = self._fuse(self.bottleneck_fuser, ct_bn, pet_bn)
+
+        fused_skips = [
+            self._fuse(fuser, ct_s, pet_s)
+            for fuser, ct_s, pet_s
+            in zip(self.skip_fusers, reversed(ct_skips), reversed(pet_skips))
+        ]
+
+        for idx in range(self.num_pool_layers):
+            skip = fused_skips[idx]
+            x = self.up_transpose_conv[idx](x)
+
+            dh = skip.shape[-2] - x.shape[-2]
+            dw = skip.shape[-1] - x.shape[-1]
+            if dh or dw:
+                x = F.pad(x, [0, dw, 0, dh], mode="reflect")
+
+            x = torch.cat([x, skip], dim=1)
+            x = self.up_conv[idx](x)
+            if self.use_att:
+                x = self.up_att[idx](x)
+
+        return self.out_conv(x)
+
+    def get_param_groups(
+        self,
+        vit_lr: float = 1e-5,
+        decoder_lr: float = 1e-4,
+        llrd_decay: float = 0.75,
+        weight_decay: float = 0.05,
+    ) -> list:
+        """AdamW param groups: LLRD over each ViT, flat `decoder_lr` for everything else."""
+        groups = vit_llrd_param_groups(self.ct_vit, self.freeze_blocks, vit_lr, llrd_decay, weight_decay)
+        groups += vit_llrd_param_groups(self.pet_vit, self.freeze_blocks, vit_lr, llrd_decay, weight_decay)
+
+        decoder_named = [
+            (n, p) for n, p in self.named_parameters()
+            if not n.startswith("ct_vit.") and not n.startswith("pet_vit.")
+        ]
+        decay = [p for n, p in decoder_named if p.requires_grad and p.ndim > 1]
+        no_decay = [p for n, p in decoder_named if p.requires_grad and p.ndim <= 1]
+        if decay:
+            groups.append({"params": decay, "lr": decoder_lr, "weight_decay": weight_decay})
+        if no_decay:
+            groups.append({"params": no_decay, "lr": decoder_lr, "weight_decay": 0.0})
+        return groups
+
 
 class _SEFuser(nn.Module):
     """
@@ -486,12 +779,15 @@ class LateFusionUNet(nn.Module):
         unet2: nn.Module,
         out_channels: int,
         fusion_mode: str = "concat",
+        return_feats: bool = False
     ):
         super().__init__()
 
         self.unet1 = unet1
         self.unet2 = unet2
         self.fusion_mode = fusion_mode.lower()
+        self.return_feats = return_feats
+        
 
         if self.fusion_mode == "concat":
             self.fusion = nn.Sequential(
@@ -520,8 +816,12 @@ class LateFusionUNet(nn.Module):
         if x2 is None:
             x2 = x1
 
-        out1 = self.unet1(x1)
-        out2 = self.unet2(x2)
+        if self.return_feats:
+            out1, feat1 = self.unet1(x1)
+            out2, feat2 = self.unet2(x2)            
+        else:
+            out1 = self.unet1(x1)
+            out2 = self.unet2(x2)
 
         if self.fusion_mode == "concat":
             fused = torch.cat([out1, out2], dim=1)
@@ -533,7 +833,7 @@ class LateFusionUNet(nn.Module):
         elif self.fusion_mode == "avg":
             fused = (out1 + out2) / 2
 
-        return fused
+        return fused, (feat1, feat2) if self.return_feats else fused
 
 class Unet(nn.Module):
     """
@@ -569,6 +869,7 @@ class Unet(nn.Module):
                 use_att:bool = False,
                 use_res = False,
                 leaky_negative_slope:float = 0.0,
+                return_feats:bool = False
                 ):
 
         super().__init__()
@@ -580,6 +881,7 @@ class Unet(nn.Module):
         self.use_res = use_res
         self.use_att = use_att
         self.leaky_negative_slope = leaky_negative_slope
+        self.return_feats = return_feats
 
         self.down_sample_layers = nn.ModuleList(
             [
@@ -656,6 +958,9 @@ class Unet(nn.Module):
         output = self.conv(output)
         if self.use_att:
             output = self.conv_att(output)
+        
+        if self.return_feats:
+            feat =  output
 
         # Upsampling path
         for idx in range(self.num_pool_layers):
@@ -677,4 +982,4 @@ class Unet(nn.Module):
                 output = self.up_att[idx](output)
 
         tumor_out = self.out_conv(output)
-        return tumor_out
+        return tumor_out, feat if self.return_feats else tumor_out

@@ -1,0 +1,53 @@
+{
+  "model": {
+    "name": "Unet",
+    "fusion": "late",
+    "in_chans": 1,
+    "out_chans": 1,
+    "chans": 32,
+    "num_pool_layers": 4,
+    "drop_prob": 0.2,
+    "use_att": true,
+    "use_res": true,
+    "leaky_negative_slope": 0.01,
+    "return_feats": true
+  },
+  "dataset": {
+    "data_dir": "/work/boursalie_lab/ahmed.osman2/MMI_DATASETS/fdg_2d",
+    "splits_json": "/work/boursalie_lab/ahmed.osman2/MMI_DATASETS/fdg_2d/splits_final_fdg.json",
+    "fold": 1,
+    "modality": "both",
+    "target_size": [
+      256,
+      256
+    ]
+  },
+  "dataloader": {
+    "batch_size": 32,
+    "num_workers": 4,
+    "seed": 100
+  },
+  "training": {
+    "epochs": 250,
+    "learning_rate": 1e-05,
+    "weight_decay": 1e-06,
+    "loss": "DiceBCELoss",
+    "input_shape": [
+      1,
+      1,
+      256,
+      256
+    ]
+  },
+  "logging": {
+    "use_wandb": true,
+    "project": "MMI",
+    "experiment_name": "fdg_unet_late_fold_1",
+    "entity": "ahmed-othman602",
+    "log_model_summary": true,
+    "ckpt_dir": "checkpoints_fdg"
+  },
+  "device": "cuda",
+  "_derived_from": "configs/late_fusion.json",
+  "_dataset_name": "autoPET FDG-PET-CT-Lesions"
+}
