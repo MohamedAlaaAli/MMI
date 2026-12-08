@@ -1,9 +1,22 @@
-from trainer import Trainer
+"""Command-line entry point for training a model from a JSON config."""
+
+import argparse
+
 import wandb
 
-wandb.login(key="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")
+from src.trainer import Trainer
+
+
+def main():
+    """Parse a config path, authenticate with W&B, and train the model."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config_path", help="Path to a configs/*.json file")
+    args = parser.parse_args()
+
+    wandb.login()
+    trainer = Trainer(config_path=args.config_path)
+    trainer.fit()
+
 
 if __name__ == "__main__":
-
-    trainer = Trainer(config_path="configs/unet.json")
-    trainer.fit()
+    main()

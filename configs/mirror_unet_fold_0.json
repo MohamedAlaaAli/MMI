@@ -1,0 +1,48 @@
+{
+  "model": {
+    "name": "MirrorUNet",
+    "_comment": "Mirror U-Net (v3), arXiv:2303.07126. Fission, not fusion: no 'fusion' key on purpose.",
+    "in_chans_ct": 1,
+    "in_chans_pet": 1,
+    "out_chans": 1,
+    "chans": 32,
+    "num_pool_layers": 4,
+    "drop_prob": 0.2,
+    "use_att": true,
+    "use_res": true,
+    "self_supervision": "shuffle",
+    "shuffle_patch": 16,
+    "noise_sigma": 0.1,
+    "use_bottleneck_decoder": true,
+    "use_classifier": true,
+    "shared_sees_clean_ct": true,
+    "lambda_seg": 1.0,
+    "lambda_rec": 0.0002,
+    "lambda_class": 0.002
+  },
+  "dataset": {
+    "data_dir": "./data2d",
+    "splits_json": "./data2d/splits_final.json",
+    "fold": 0,
+    "modality": "both",
+    "target_size": [
+      256,
+      256
+    ]
+  },
+  "dataloader": {
+    "batch_size": 16,
+    "num_workers": 4,
+    "seed": 100
+  },
+  "training": {
+    "epochs": 250,
+    "loss": "DiceBCELoss"
+  },
+  "logging": {
+    "project": "MMI",
+    "experiment_name": "mirror_unet_v3_fold_0",
+    "entity": "ahmed-othman602",
+    "ckpt_dir": "checkpoints"
+  }
+}

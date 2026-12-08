@@ -1,0 +1,65 @@
+{
+  "model": {
+    "name": "ViTUNet",
+    "in_chans": 1,
+    "out_chans": 1,
+    "chans": 32,
+    "num_pool_layers": 4,
+    "drop_prob": 0.2,
+    "use_att": true,
+    "use_res": true,
+    "return_feats": true,
+    "vit": {
+      "name": "vit_base_patch16_224.augreg_in21k",
+      "img_size": 256,
+      "freeze_blocks": 8,
+      "tap_indices": [
+        2,
+        5,
+        8,
+        11
+      ],
+      "drop_path_rate": 0.1
+    }
+  },
+  "dataset": {
+    "data_dir": "/work/boursalie_lab/ahmed.osman2/MMI_DATASETS/fdg_2d",
+    "splits_json": "/work/boursalie_lab/ahmed.osman2/MMI_DATASETS/fdg_2d/splits_final_fdg.json",
+    "fold": 0,
+    "modality": "ct",
+    "target_size": [
+      256,
+      256
+    ]
+  },
+  "dataloader": {
+    "batch_size": 16,
+    "num_workers": 4,
+    "seed": 100
+  },
+  "training": {
+    "epochs": 250,
+    "loss": "DiceBCELoss"
+  },
+  "optimizer": {
+    "vit_lr": 1e-05,
+    "decoder_lr": 0.0001,
+    "llrd_decay": 0.75,
+    "weight_decay": 0.05,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "warmup_ratio": 0.05,
+    "min_lr": 1e-06
+  },
+  "logging": {
+    "project": "MMI",
+    "experiment_name": "fdg_vit_ct_fold_0",
+    "entity": "ahmed-othman602",
+    "ckpt_dir": "checkpoints_fdg"
+  },
+  "_derived_from": "configs/vit_early_fusion.json",
+  "_dataset": "fdg",
+  "_note": "unimodal baseline: CT only"
+}

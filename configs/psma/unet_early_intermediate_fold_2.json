@@ -1,0 +1,45 @@
+{
+  "model": {
+    "name": "EarlyIntermediateFusionUNet",
+    "fusion": "early_intermediate",
+    "fusion_mode": "attention",
+    "fuse_skips": true,
+    "in_chans_ct": 1,
+    "in_chans_pet": 1,
+    "out_chans": 1,
+    "chans": 32,
+    "num_pool_layers": 4,
+    "drop_prob": 0.2,
+    "use_att": true,
+    "use_res": true,
+    "fusion_depth": 2
+  },
+  "dataset": {
+    "data_dir": "./data2d",
+    "splits_json": "./data2d/splits_final.json",
+    "fold": 2,
+    "modality": "both",
+    "target_size": [
+      256,
+      256
+    ]
+  },
+  "dataloader": {
+    "batch_size": 16,
+    "num_workers": 4,
+    "seed": 100
+  },
+  "training": {
+    "epochs": 250,
+    "loss": "DiceBCELoss"
+  },
+  "logging": {
+    "project": "MMI",
+    "experiment_name": "psma_unet_early_intermediate_fold_2",
+    "entity": "ahmed-othman602",
+    "ckpt_dir": "checkpoints"
+  },
+  "_derived_from": "configs/unet.json",
+  "_dataset": "psma",
+  "_note": "fusion-depth ablation: fused 2 layers before the bottleneck (unet_intermediate fuses at it)"
+}
