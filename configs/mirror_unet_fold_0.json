@@ -22,7 +22,7 @@
   },
   "dataset": {
     "data_dir": "./data2d",
-    "splits_json": "splits_final.json",
+    "splits_json": "./data2d/splits_final.json",
     "fold": 0,
     "modality": "both",
     "target_size": [
@@ -37,23 +37,12 @@
   },
   "training": {
     "epochs": 250,
-    "learning_rate": 1e-05,
-    "weight_decay": 1e-06,
-    "loss": "DiceBCELoss",
-    "input_shape": [
-      1,
-      1,
-      256,
-      256
-    ]
+    "loss": "DiceBCELoss"
   },
   "logging": {
-    "use_wandb": true,
     "project": "MMI",
     "experiment_name": "mirror_unet_v3_fold_0",
     "entity": "ahmed-othman602",
-    "log_model_summary": true,
     "ckpt_dir": "checkpoints"
-  },
-  "device": "cuda"
+  }
 }

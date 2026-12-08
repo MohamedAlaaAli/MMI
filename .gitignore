@@ -85,6 +85,7 @@ Thumbs.db
 # =========================
 .env
 .env.*
+!.env.example
 
 # =========================
 # PyTorch / ML
@@ -101,6 +102,7 @@ data_2d/
 data2d/
 logs/
 *.sh
+!/train_and_emap.sh
 *.nii.gz
 *.npy
 *.npz
